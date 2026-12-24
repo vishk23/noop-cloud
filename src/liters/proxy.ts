@@ -1,10 +1,13 @@
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import type { IncomingMessage } from "node:http";
 import type express from "express";
 import type { Config } from "../config.js";
 import { tokenScope } from "../auth.js";
 import { IngestError, requireSpaceFor } from "../ingest.js";
 import { isVolumeError, storageFailureMessage } from "../storage.js";
+import { litersTmpDir } from "./sink.js";
 
 /**
  * `/liters/*` — the phone's push endpoint.
@@ -76,6 +79,51 @@ function splitAddr(addr: string): { host: string; port: number } {
  */
 const isStream = (url: string) => url.split("?")[0].replace(/\/+$/, "").endsWith("/stream");
 
+/**
+ * `requireSpaceFor`, plus one chance for the sink to make room first.
+ *
+ * The push that does not fit is the big one: a full-database snapshot after the phone rewrote its
+ * whole store (a schema compaction, a `VACUUM`). The room it needs is very often already on the
+ * volume as bucket history the mirror has applied and ordinary retention keeps "just because". The
+ * sink is the only owner of bucket files, so instead of deleting anything here this leaves a
+ * `space-wanted` note (`<bytes> <unix_ms>`) in the sink's tmp dir and re-checks for up to
+ * `spaceWaitMs`. The sink reads the note every apply round and prunes applied segments down to
+ * `LITERS_LTX_PRESSURE_KEEP` under every retention invariant (`liters-sink/src/space.rs`). Waiting
+ * while the body is unread costs nothing but TCP backpressure; if the room never appears the push
+ * still gets the same 507 it always did, and the note expires on its own.
+ *
+ * Only a DECLARED size asks: a chunked push has no size to ask for, and asking for "the floor"
+ * would let any push strip the bucket's history.
+ */
+async function requireSpaceOrReclaim(bytes: number, cfg: Config): Promise<void> {
+  try {
+    requireSpaceFor(bytes, cfg, "liters push");
+    return;
+  } catch (e) {
+    const wait = cfg.liters.spaceWaitMs ?? 0;
+    if (!(e instanceof IngestError) || bytes <= 0 || wait <= 0) throw e;
+    try {
+      const dir = litersTmpDir(cfg);
+      fs.mkdirSync(dir, { recursive: true });
+      const note = path.join(dir, "space-wanted");
+      fs.writeFileSync(`${note}.tmp`, `${bytes} ${Date.now()}\n`);
+      fs.renameSync(`${note}.tmp`, note);
+    } catch {
+      throw e; // cannot even leave the note: the original refusal is the honest answer
+    }
+    const deadline = Date.now() + wait;
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 250));
+      try {
+        requireSpaceFor(bytes, cfg, "liters push");
+        return;
+      } catch (again) {
+        if (Date.now() >= deadline) throw again;
+      }
+    }
+  }
+}
+
 export function litersProxy(cfg: Config): express.RequestHandler {
   const { host, port } = splitAddr(cfg.liters.sinkAddr);
 
@@ -100,9 +148,10 @@ export function litersProxy(cfg: Config): express.RequestHandler {
         // size term is zero and this degrades to "is there still headroom at all", which is the
         // question that actually matters on a volume that has been to zero.
         const bytes = Number.isFinite(declared) && declared > 0 ? declared * 2 : 0;
-        requireSpaceFor(bytes, cfg, "liters push");
+        await requireSpaceOrReclaim(bytes, cfg);
       } catch (e) {
         if (e instanceof IngestError) {
+          if (e.status === 507) res.setHeader("retry-after", "60");
           return reject(req, res, e.status, { error: e.code, detail: e.message });
         }
         if (isVolumeError(e)) {

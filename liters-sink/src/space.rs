@@ -18,6 +18,7 @@
 
 use std::io::BufReader;
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use liters::{ReplicaClient, Txid};
 use ltx::Decoder;
@@ -116,9 +117,78 @@ pub fn plan(
     })
 }
 
+/// File (in the sink's tmp dir) through which the Express proxy asks for room for a push it is
+/// about to refuse. See [`wanted`].
+pub const WANT_FILE: &str = "space-wanted";
+
+/// A request older than this is ignored and removed: the push it described has long since been
+/// refused or retried, and a stale request must not keep the bucket pruned to the bone forever.
+pub const WANT_MAX_AGE: Duration = Duration::from_secs(600);
+
+/// Bytes a pending push has asked the volume to have free (on top of the headroom floor), or
+/// `None` when nobody is asking.
+///
+/// Why this exists: the one push that does not fit is the big one — a full-database snapshot after
+/// the phone rewrites its whole store (a schema compaction, a `VACUUM`). Express refuses it with
+/// 507 when `2 x content-length + headroom` is not free, which is correct, but the space it needs
+/// is very often sitting in this very bucket as already-applied history that ordinary retention
+/// (`LITERS_LTX_KEEP`) is keeping for nobody in particular. Express cannot delete bucket files —
+/// the sink is their only owner — so it leaves this note, waits a few seconds, and re-checks. The
+/// sink reads it every round and, while the volume is short of what was asked, prunes applied
+/// segments down to `LITERS_LTX_PRESSURE_KEEP`. Every retention invariant still holds (unapplied
+/// data, the file at the mirror's position, each level's head and the grace window are never
+/// touched), so this can only remove history the mirror has already absorbed.
+///
+/// Format: one line, `<bytes> <unix_ms>`. Anything unparseable reads as "nobody is asking".
+pub fn wanted(tmp_dir: &Path, now: SystemTime) -> Option<u64> {
+    let p = tmp_dir.join(WANT_FILE);
+    let s = std::fs::read_to_string(&p).ok()?;
+    let mut it = s.split_whitespace();
+    let bytes: u64 = it.next()?.parse().ok()?;
+    let at_ms: u64 = it.next()?.parse().ok()?;
+    let at = UNIX_EPOCH + Duration::from_millis(at_ms);
+    let age = now.duration_since(at).unwrap_or(Duration::ZERO);
+    if age > WANT_MAX_AGE {
+        let _ = std::fs::remove_file(&p);
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Withdraws a satisfied request.
+pub fn clear_wanted(tmp_dir: &Path) {
+    let _ = std::fs::remove_file(tmp_dir.join(WANT_FILE));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wanted_reads_a_fresh_request_and_expires_a_stale_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert_eq!(wanted(dir.path(), now), None);
+
+        let ms = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_millis();
+        std::fs::write(dir.path().join(WANT_FILE), format!("2147483648 {}\n", ms(now) - 5_000)).unwrap();
+        assert_eq!(wanted(dir.path(), now), Some(2_147_483_648));
+
+        std::fs::write(dir.path().join(WANT_FILE), "garbage").unwrap();
+        assert_eq!(wanted(dir.path(), now), None);
+
+        std::fs::write(
+            dir.path().join(WANT_FILE),
+            format!("100 {}", ms(now - WANT_MAX_AGE - Duration::from_secs(1))),
+        )
+        .unwrap();
+        assert_eq!(wanted(dir.path(), now), None);
+        assert!(!dir.path().join(WANT_FILE).exists(), "a stale request is removed");
+
+        std::fs::write(dir.path().join(WANT_FILE), format!("100 {}", ms(now))).unwrap();
+        clear_wanted(dir.path());
+        assert_eq!(wanted(dir.path(), now), None);
+    }
 
     #[test]
     fn needed_is_spool_plus_growth_plus_headroom_and_fits_is_exact() {

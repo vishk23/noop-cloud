@@ -44,6 +44,10 @@ pub struct Status {
     /// Committed segments retained per level. Published so the active policy is visible next to the
     /// bucket size it is meant to bound, rather than only in the deploy's environment.
     pub ltx_keep: u64,
+    /// Bytes an Express-refused push is currently asking for (`space::wanted`); 0 when none.
+    pub space_wanted_bytes: u64,
+    /// Segments dropped by pressure retention, a subset of `pruned_total`.
+    pub pressure_pruned_total: u64,
 }
 
 fn escape(s: &str) -> String {
@@ -76,7 +80,8 @@ impl Status {
                 "\"lastError\":{},\"lockBusy\":{},\"applies\":{},\"lockBusyTotal\":{},",
                 "\"errorsTotal\":{},\"freeBytes\":{},\"bucketBytes\":{},\"mirrorBytes\":{},",
                 "\"spaceOk\":{},\"sweptTotal\":{},\"prunedTotal\":{},\"prunedBytesTotal\":{},",
-                "\"startedAtMs\":{},\"minFreeBytes\":{},\"ltxKeep\":{}}}"
+                "\"startedAtMs\":{},\"minFreeBytes\":{},\"ltxKeep\":{},",
+                "\"spaceWantedBytes\":{},\"pressurePrunedTotal\":{}}}"
             ),
             self.ok,
             self.position,
@@ -97,6 +102,8 @@ impl Status {
             self.started_at_ms,
             self.min_free_bytes,
             self.ltx_keep,
+            self.space_wanted_bytes,
+            self.pressure_pruned_total,
         )
     }
 

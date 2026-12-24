@@ -250,11 +250,31 @@ export class Mirror {
   // successive diff exactly at a same-second pair, pulling RMSSD from 50ms to 46ms). `rowid` reflects
   // real insertion/arrival order and isn't a value, so it can't invert two beats' true sequence —
   // ordering by it instead is a deliberate deviation from the app's own query, not an oversight.
+  //
+  // Two later phone schemas change what is available, so the tiebreak is chosen per mirror:
+  //  - v30 (#823) added `ord`, each beat's EMISSION position within its second. It is the true beat
+  //    order — better than arrival order — and the app now sorts `ts, ord, rrMs, seq`. Pre-v30 rows
+  //    have `ord` NULL, which sorts first and falls through to the next key, exactly as in the app.
+  //  - Forge's compact layout (CompactSampleLayout, v111 for rrInterval) makes the table
+  //    `WITHOUT ROWID`. There is no rowid any more, and `ORDER BY rowid` is a hard
+  //    "no such column: rowid" on every hrv_series call, not a soft degradation. The table is then
+  //    stored in PRIMARY KEY order (deviceId, ts, rrMs, seq), so `rrMs, seq` is the only remaining
+  //    tiebreak and is what the app itself uses.
+  private rrTiebreak: string | null = null;
+  private rrIntervalTiebreak(): string {
+    if (this.rrTiebreak !== null) return this.rrTiebreak;
+    const cols = new Set((this.db.prepare("PRAGMA table_info(rrInterval)").all() as { name: string }[]).map((c) => c.name));
+    let hasRowid = true;
+    try { this.db.prepare("SELECT rowid FROM rrInterval LIMIT 0").all(); } catch { hasRowid = false; }
+    const keys = [cols.has("ord") ? "ord" : null, hasRowid ? "rowid" : "rrMs", hasRowid ? null : (cols.has("seq") ? "seq" : null)];
+    this.rrTiebreak = keys.filter((k): k is string => k !== null).join(", ");
+    return this.rrTiebreak;
+  }
   rrIntervalsRange(opts: { fromTs: number; toTs: number; deviceId?: string; limit: number }): RRIntervalRow[] {
     const where = ["ts >= ? AND ts <= ?"]; const args: any[] = [opts.fromTs, opts.toTs];
     if (opts.deviceId) { where.push("deviceId = ?"); args.push(opts.deviceId); }
     args.push(opts.limit);
-    return this.db.prepare(`SELECT deviceId, ts, rrMs FROM rrInterval WHERE ${where.join(" AND ")} ORDER BY ts, rowid LIMIT ?`).all(...args) as any[];
+    return this.db.prepare(`SELECT deviceId, ts, rrMs FROM rrInterval WHERE ${where.join(" AND ")} ORDER BY ts, ${this.rrIntervalTiebreak()} LIMIT ?`).all(...args) as any[];
   }
   sleepSessionAt(deviceId: string, startTs: number) {
     return (this.db.prepare("SELECT deviceId, startTs, endTs, efficiency, restingHr, avgHrv, userEdited, stagesJSON FROM sleepSession WHERE deviceId = ? AND startTs = ?").get(deviceId, startTs) as any) ?? null;

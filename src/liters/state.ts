@@ -38,6 +38,13 @@ export interface LitersStatus {
   minFreeBytes: number;
   /** Committed segments the sink retains per level. `bucketBytes` should stay near this many. */
   ltxKeep: number;
+  /**
+   * Bytes a push refused for space is asking the sink to make room for (`space-wanted`, see
+   * src/liters/proxy.ts); 0 when none. Absent from sinks that predate the mechanism.
+   */
+  spaceWantedBytes?: number;
+  /** Segments dropped by pressure retention while a push waited for room; a subset of `prunedTotal`. */
+  pressurePrunedTotal?: number;
 }
 
 export type LitersCfg = Pick<Config, "liters" | "mirrorPath">;

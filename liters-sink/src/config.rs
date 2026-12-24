@@ -33,6 +33,9 @@ pub struct Config {
     /// How much committed LTX history the bucket may hold. Distinct from `tmp_sweep_age` in every
     /// way that matters — see `retention.rs` and the 2026-08-03 outage it documents.
     pub retention: Policy,
+    /// `keep` while a pending push has asked for space it cannot get (see `space::wanted`). The
+    /// retention invariants still apply on top of it, so `1` means "only what must survive".
+    pub pressure_keep: u64,
     /// `PRAGMA quick_check` after a full restore. Cheap relative to a restore, and it is the only
     /// thing that distinguishes "restored" from "wrote 766 MB of plausible garbage".
     pub integrity_check: bool,
@@ -105,6 +108,7 @@ impl Config {
                 max_age: Duration::from_millis(env_u64("LITERS_LTX_MAX_AGE_MS", 0)?),
                 grace: Duration::from_millis(env_u64("LITERS_LTX_PRUNE_GRACE_MS", 60_000)?),
             },
+            pressure_keep: env_u64("LITERS_LTX_PRESSURE_KEEP", 1)?,
             integrity_check: env_bool("LITERS_INTEGRITY_CHECK", true),
             adopt_existing_mirror: env_bool("LITERS_ADOPT_EXISTING_MIRROR", true),
         })

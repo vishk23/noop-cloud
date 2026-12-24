@@ -34,6 +34,14 @@ export interface SinkHandle {
 const BACKOFF_MS = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000];
 
 /**
+ * The sink's spool directory (`LITERS_TMP_DIR`): next to the bucket, on the data volume. Also where
+ * the proxy leaves a `space-wanted` note for the sink (see `liters-sink/src/space.rs`).
+ */
+export function litersTmpDir(cfg: Config): string {
+  return path.join(path.dirname(cfg.liters.bucketDir), "ltx-tmp");
+}
+
+/**
  * Starts and supervises the sink. Returns `null` — and logs why exactly once — when the feature is
  * off or cannot run. A missing binary is NOT fatal to the server: `/ingest` is the fallback and a
  * cloud that will not boot is worse than one missing an optional path.
@@ -53,7 +61,7 @@ export function startLitersSink(cfg: Config): SinkHandle | null {
   }
 
   fs.mkdirSync(cfg.liters.bucketDir, { recursive: true });
-  const tmpDir = path.join(path.dirname(cfg.liters.bucketDir), "ltx-tmp");
+  const tmpDir = litersTmpDir(cfg);
   fs.mkdirSync(tmpDir, { recursive: true });
 
   let child: ChildProcess | null = null;
