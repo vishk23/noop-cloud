@@ -203,6 +203,62 @@ describe("liters proxy — refusals stay deliverable", () => {
     });
   });
 
+  it("asks the sink for room and forwards the push once the room appears", async () => {
+    const c = cfg({ minFreeBytes: Number.MAX_SAFE_INTEGER, liters: { spaceWaitMs: 5_000 } });
+    await withApp(c, async (port) => {
+      // Stands in for the sink's pressure retention freeing applied bucket history.
+      const freed = setTimeout(() => { c.minFreeBytes = 1024; }, 600);
+      try {
+        const r = await call(port, "PUT", "/liters/ltx/0/0000000000000001-0000000000000001.ltx", {
+          body: Buffer.alloc(64), contentLength: 64,
+        });
+        expect(r.status).toBe(200);
+        expect(seen).toHaveLength(1);
+      } finally { clearTimeout(freed); }
+      // The note the sink reads: twice the declared body (spool + bucket), and when it was asked.
+      const note = fs.readFileSync(path.join(dataDir, "ltx-tmp", "space-wanted"), "utf8");
+      expect(note).toMatch(/^128 \d{13}\n$/);
+    });
+  });
+
+  it("still 507s, retryably, when no room appears within the wait", async () => {
+    await withApp(cfg({ minFreeBytes: Number.MAX_SAFE_INTEGER, liters: { spaceWaitMs: 400 } }), async (port) => {
+      const t0 = Date.now();
+      const r = await call(port, "PUT", "/liters/ltx/0/0000000000000001-0000000000000001.ltx", {
+        body: Buffer.alloc(64), contentLength: 64,
+      });
+      expect(r.status).toBe(507);
+      expect(r.headers["retry-after"]).toBe("60");
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(400);
+      expect(seen).toHaveLength(0);
+    });
+  });
+
+  it("a chunked push never asks the sink to prune — it has no size to ask for", async () => {
+    await withApp(cfg({ minFreeBytes: Number.MAX_SAFE_INTEGER, liters: { spaceWaitMs: 5_000 } }), async (port) => {
+      const t0 = Date.now();
+      // Explicitly chunked: Node's client adds a content-length on its own when the whole body is
+      // handed to end(), which would make this a declared push.
+      const r = await call(port, "PUT", "/liters/ltx/0/0000000000000001-0000000000000001.ltx", {
+        body: Buffer.alloc(64), headers: { "transfer-encoding": "chunked" },
+      });
+      expect(r.status).toBe(507);
+      expect(Date.now() - t0).toBeLessThan(2_000);
+      expect(fs.existsSync(path.join(dataDir, "ltx-tmp", "space-wanted"))).toBe(false);
+    });
+  });
+
+  it("accepts a declared multi-GiB snapshot push up to the default ceiling's space check", async () => {
+    // 2.6 GB declared, against the production default ceiling: refused for SPACE (507, retryable),
+    // never for size (413, permanent) — the old 1 GiB default answered 413 here.
+    await withApp(cfg({ minFreeBytes: Number.MAX_SAFE_INTEGER, liters: { maxPushBytes: 8_589_934_592 } }), async (port) => {
+      const r = await call(port, "PUT", "/liters/ltx/0/0000000000000001-0000000000000001.ltx", {
+        body: Buffer.alloc(64), contentLength: 2_600_000_000,
+      });
+      expect(r.status).toBe(507);
+    });
+  });
+
   it("still preflights a chunked push, where there is no content-length to measure", async () => {
     await withApp(cfg({ minFreeBytes: Number.MAX_SAFE_INTEGER }), async (port) => {
       // No content-length at all: the size term degrades to zero and the headroom floor is what

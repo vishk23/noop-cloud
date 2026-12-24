@@ -312,6 +312,7 @@ impl Sink {
         // downstream of it never executed and the process sat wedged against a full volume it was
         // itself responsible for filling. A reclaim path reachable only on the healthy path is not a
         // reclaim path. See retention.rs; `pos` is what makes it safe, so it is read first.
+        self.relieve_pressure(Txid(pos));
         self.prune(Txid(pos));
 
         // Measured AFTER retention, so the preflight and the status file describe the volume as it
@@ -500,6 +501,46 @@ impl Sink {
                     p.removed, position.0, p.bytes, self.cfg.retention.keep
                 ),
             );
+        }
+    }
+
+    /// Make room for a push Express is about to refuse (see `space::wanted`). Same placement and the
+    /// same never-fails contract as `prune`: it runs before the up-to-date check and before the
+    /// preflight, because the push asking for room has not arrived yet and so cannot be what makes
+    /// a round interesting.
+    fn relieve_pressure(&mut self, position: Txid) {
+        let Some(want) = space::wanted(&self.cfg.tmp_dir, SystemTime::now()) else {
+            self.st.space_wanted_bytes = 0;
+            return;
+        };
+        self.st.space_wanted_bytes = want;
+        let enough = want.saturating_add(self.cfg.min_free_bytes);
+        if space::free_bytes(&self.cfg.tmp_dir).is_none_or(|free| free >= enough) {
+            space::clear_wanted(&self.cfg.tmp_dir);
+            self.st.space_wanted_bytes = 0;
+            return;
+        }
+        let policy = retention::Policy {
+            keep: self.cfg.pressure_keep.min(self.cfg.retention.keep),
+            ..self.cfg.retention
+        };
+        let p = retention::prune(self.client.as_ref(), position, &policy);
+        if p.removed > 0 {
+            self.st.pruned_total += p.removed;
+            self.st.pruned_bytes_total += p.bytes;
+            self.st.pressure_pruned_total += p.removed;
+            log(
+                "pressure-pruned",
+                &format!(
+                    "a {want}-byte push is waiting for space: dropped {} applied LTX segment(s) below \
+                     position {}, reclaimed {} bytes (pressure keep={})",
+                    p.removed, position.0, p.bytes, policy.keep
+                ),
+            );
+        }
+        if space::free_bytes(&self.cfg.tmp_dir).is_none_or(|free| free >= enough) {
+            space::clear_wanted(&self.cfg.tmp_dir);
+            self.st.space_wanted_bytes = 0;
         }
     }
 

@@ -175,6 +175,70 @@ after a *completed* apply, so the next round re-applies the same file and rewrit
 body into `std::env::temp_dir()`, which on a Fly machine is the container root filesystem, not the
 10.5 GB volume. A snapshot push would fill the rootfs while the volume sat empty.
 
+### 5.1 Multi-GB snapshot pushes (the post-Forge upgrade)
+
+Forge's compaction migrations (`CompactSampleLayout`, v100–v114, which rewrite every raw stream
+table as `WITHOUT ROWID`) and its first nightly `VACUUM` (`StoreCompaction`) rewrite most pages of
+the phone's store. The next liters push after each one is therefore a **full-database snapshot**,
+one L0 file. The store measured 2.48 GB after migration and ~1.38 GB after the VACUUM. LTX
+compresses pages with LZ4, and the 2026-07-27 measurement was a 312 MB snapshot for a 782 MB
+database (~0.4×), so expect roughly 1.0 GB and then 0.55 GB on the wire, and plan for up to the
+raw size.
+
+Every limit on that path, and where it stands now:
+
+| limit | where | before | now |
+|---|---|---|---|
+| body ceiling | `LITERS_MAX_PUSH_BYTES`, `src/config.ts` | 1 GiB → **413, permanent** | 8 GiB. The space check is the real guard |
+| push preflight | `src/liters/proxy.ts` | `2 × content-length + MIN_FREE_BYTES`, else 507 | same, but first asks the sink for room (below), then 507 with `Retry-After: 60` |
+| PUT spool + bucket write | liters `Mount` (pinned rev) | body spooled whole, then copied into the bucket: **2 × S peak** | unchanged (liters-side; see below) |
+| apply preflight | `liters-sink/src/space.rs` | `S + growth + headroom` | unchanged |
+| apply spool | liters `Replica::apply_ltx_file` → `{db}.apply.tmp` | **S** | unchanged (liters-side) |
+| bucket history | retention, `LITERS_LTX_KEEP=3` | applied history kept regardless of free space | pruned to `LITERS_LTX_PRESSURE_KEEP` (1) while a push is waiting for room |
+| Node `requestTimeout` (300 s) | Node HTTP server | — | **not a limit.** Measured on Node 20 and 24: it never cuts a request whose headers are complete and whose body is still flowing |
+| proxy → sink idle timeout | `proxy.ts`, 300 s | — | idle, not total. The sink's post-body byte compare and bucket copy of a 2.6 GB file take tens of seconds |
+| sink body read timeout | liters `Mount`, 30 s per read | — | idle, not total. A slow but flowing uplink is fine |
+| phone-side transfer | liters `push()`, synchronous | dies when iOS suspends the app | the phone can now upload the L0 from its own background `URLSession` (`LitersWriter.preparePush`/`completePush`, vishk23/liters-mobile `docs/ios-background-upload.md`). The server needs no change for that: it is the same `PUT`, framed with `Content-Length` instead of chunked |
+
+**Space requests.** When the push preflight fails for a push with a declared length, the proxy
+writes `ltx-tmp/space-wanted` (`<bytes> <unix_ms>`) and re-checks every 250 ms for up to
+`LITERS_SPACE_WAIT_MS` (8 s). The sink reads the note every round. While free space is below
+`bytes + LITERS_MIN_FREE_BYTES` it runs retention with `keep = LITERS_LTX_PRESSURE_KEEP`. Every
+retention invariant still holds (unapplied files, the file at the position, each level's head and
+the grace window are untouched), so this removes only history the mirror has already absorbed. The
+note is withdrawn once the space exists and expires after 10 minutes. `/status` reports
+`liters.status.spaceWantedBytes` and `pressurePrunedTotal`. A chunked push has no size to ask for
+and never triggers it.
+
+**Peak disk for one snapshot of S bytes** (worst case, everything else already on the volume):
+`mirror + 2S` while the PUT is received (spool plus bucket copy), then
+`mirror_new + S (bucket) + S (apply spool)` during the apply. At S ≈ 1 GB against a ~1–2.5 GB
+mirror this fits a 10 GB volume with room to spare, provided nothing else is holding the space.
+Apart from bucket history, which pressure retention now handles, two things can be:
+
+- **`mirror.sqlite.pre-liters`**, the `/ingest`-era mirror moved aside at takeover (§4). Nothing
+  deletes it. Check its size before the upgrade push, and copy it off the volume or delete it if
+  the liters mirror has been healthy since.
+- **`.staged-*` and bucket `.tmp` corpses.** These are swept automatically after their age guard.
+
+**Operational procedure for the upgrade push** (operator steps; none of this is automated):
+
+1. Before the phone runs the Forge build: `fly ssh console -a vk-noop-cloud`, `df -h /data`,
+   `du -sh /data/*`. Remove or offload `mirror.sqlite.pre-liters` if present. Confirm
+   `GET /status` shows `liters.status.ok` and `position == bucketMax`.
+2. Let the phone push. Watch `GET /status`. `spaceWantedBytes > 0` with `freeBytes` not rising
+   means the remaining space is not reclaimable bucket history (step 1 was skipped, or the mirror
+   itself is the space).
+3. After the apply (`position` jumps to the snapshot's TXID), retention returns the bucket to
+   `LITERS_LTX_KEEP` files on its own. The second, smaller snapshot after the first VACUUM goes the
+   same way.
+
+**Not fixed here, and why.** The two `S`-sized copies inside liters, the PUT spool and the apply
+spool, are both avoidable on a directory backing. The spool could be renamed into the bucket
+instead of copied (they share a filesystem here), and a local bucket file could be applied in
+place instead of being re-spooled. Both changes belong in liters and would need a new pinned rev.
+Neither is needed for a ~1 GB snapshot on a 10 GB volume, so the pin is unchanged.
+
 ---
 
 ## 6. Orphaned artifacts

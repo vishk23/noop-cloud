@@ -59,6 +59,11 @@ export interface Config {
     statusPath: string;
     /** Largest single LTX body accepted. A snapshot push is the whole database, so this is not small. */
     maxPushBytes: number;
+    /**
+     * How long a push that does not fit waits for the sink to reclaim applied bucket history before
+     * it is refused with 507 (see `src/liters/proxy.ts`). 0 refuses at once.
+     */
+    spaceWaitMs?: number;
     /** Seconds without a status-file update after which the sink counts as stalled. */
     staleStatusSeconds: number;
   };
@@ -136,10 +141,17 @@ export function loadConfig(): Config {
       binPath: process.env.LITERS_SINK_BIN ?? "/app/bin/noop-liters-sink",
       bucketDir: process.env.LITERS_BUCKET_DIR ?? path.join(dataDir, "ltx-bucket"),
       statusPath: process.env.LITERS_STATUS_PATH ?? path.join(dataDir, "liters-sink-status.json"),
-      // 1 GiB, matching MAX_INGEST_BYTES for the same reason: a `snapshotting = true` push carries
-      // the WHOLE database as one LTX file, so the ceiling on a push is the ceiling on the database,
-      // not on a delta. requireSpaceFor is what refuses a body the volume cannot hold today.
-      maxPushBytes: Number(process.env.LITERS_MAX_PUSH_BYTES ?? 1_073_741_824),
+      // 8 GiB. A `snapshotting = true` push carries the WHOLE database as one LTX file, so the
+      // ceiling on a push is the ceiling on the database, not on a delta — and it was 1 GiB, which a
+      // post-compaction snapshot (Forge's WITHOUT ROWID rewrite + first VACUUM: a 1.4-2.6 GB store,
+      // ~0.4x that as LZ4 LTX) can exceed. It also only ever applied to a declared length: the
+      // in-process liters client pushes chunked, but a background URLSession upload-from-file sends
+      // Content-Length, so the cap starts biting exactly when large uploads become possible. A 413
+      // is permanent; the real guard is requireSpaceFor (507, retryable), which measures the volume
+      // as it is. This value only stops an absurd declaration (more than a 10 GB volume could ever
+      // apply) before any work is done.
+      maxPushBytes: Number(process.env.LITERS_MAX_PUSH_BYTES ?? 8_589_934_592),
+      spaceWaitMs: Number(process.env.LITERS_SPACE_WAIT_MS ?? 8_000),
       staleStatusSeconds: Number(process.env.LITERS_STALE_STATUS_SECONDS ?? 120),
     },
   };

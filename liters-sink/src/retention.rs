@@ -318,6 +318,25 @@ mod tests {
         assert_eq!(txids(&victims), vec![1, 2, 3, 4]);
     }
 
+    /// Pressure retention (`LITERS_LTX_PRESSURE_KEEP`, see `space::wanted`), on the shape it exists
+    /// for: the phone rewrote its whole store, the mirror is applied through 6, and a full-database
+    /// snapshot is about to arrive as L0 7. Normal retention keeps 4 and 5 (applied history kept for
+    /// nobody); pressure retention drops them too. The file at the position (6) and the head stay
+    /// whatever `keep` says, which is what keeps the incremental apply of 7 and the phone's lineage
+    /// check working.
+    #[test]
+    fn pressure_keep_reclaims_applied_history_ahead_of_a_big_push() {
+        let files: Vec<FileInfo> = (1..=6).map(|n| seg(n, 400_000_000, 86_400)).collect();
+        let normal = plan(&[(0, files.clone())], Txid(6), &Policy::default(), now());
+        assert_eq!(txids(&normal), vec![1, 2, 3]);
+        let pressure = Policy {
+            keep: 1,
+            ..Policy::default()
+        };
+        let victims = plan(&[(0, files)], Txid(6), &pressure, now());
+        assert_eq!(txids(&victims), vec![1, 2, 3, 4, 5]);
+    }
+
     /// Invariant 2, the one that is not obvious. With every segment applied and `keep: 0`, the
     /// tempting answer is "delete all ten". Doing so drops bucket max below the mirror's position,
     /// which `Replica::finish_incremental` reports as `Error::Diverged` (and `auto_reset` is off, so

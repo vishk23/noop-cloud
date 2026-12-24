@@ -724,3 +724,53 @@ fn retention_can_be_turned_off_entirely() {
     );
     assert_eq!(status_field(&l.status(), "prunedTotal").unwrap(), 0);
 }
+
+/// Pressure retention, end to end: Express leaves a `space-wanted` note for a push it is about to
+/// refuse, and the sink answers it by pruning applied history beyond what `LITERS_LTX_KEEP` keeps.
+/// The request here is deliberately larger than any real volume, so the sink stays "under
+/// pressure" and the assertion is about what it may and may not take. Then — the production risk
+/// again — the same pusher continues incrementally: the head was not taken.
+#[test]
+fn a_space_request_prunes_applied_history_but_never_the_head() {
+    let l = Layout::new();
+    let conn = create_source(&l.source());
+    let sink = l.serve_with(TOKEN, &[("LITERS_LTX_KEEP", "10"), ("LITERS_LTX_PRUNE_GRACE_MS", "0")]);
+    let mut w = writer_for(&sink, &l.source(), Some(TOKEN)).unwrap();
+    let mut last = 0u64;
+    for i in 0..5 {
+        insert(&conn, &format!("b{i}"), 10);
+        last = w.push().unwrap().txid.0;
+        wait_for_round(&l.status(), last);
+    }
+    assert_eq!(l0_txids(&l.bucket()).len(), last as usize, "keep=10 retains everything");
+
+    let want: u64 = 1 << 60;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    std::fs::write(l.dir.path().join("tmp").join("space-wanted"), format!("{want} {now_ms}\n"))
+        .unwrap();
+
+    wait_for(
+        || l0_txids(&l.bucket()) == vec![last],
+        "pressure retention to reduce the bucket to its head",
+    );
+    wait_for(
+        || status_field(&l.status(), "pressurePrunedTotal").unwrap_or(0) >= last - 1,
+        "the status file to count pressure pruning",
+    );
+    assert_eq!(status_field(&l.status(), "spaceWantedBytes"), Some(want));
+
+    insert(&conn, "after-pressure", 10);
+    let r = w.push().unwrap();
+    assert_eq!(r.uploaded, 1, "the head survived: no rebaseline, one delta");
+    wait_for_round(&l.status(), r.txid.0);
+    assert_eq!(rows(&l.mirror()), rows(&l.source()));
+
+    std::fs::remove_file(l.dir.path().join("tmp").join("space-wanted")).unwrap();
+    wait_for(
+        || status_field(&l.status(), "spaceWantedBytes") == Some(0),
+        "a withdrawn request to clear from the status file",
+    );
+}
